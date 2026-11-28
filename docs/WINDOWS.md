@@ -38,7 +38,17 @@ GRANT ALL PRIVILEGES ON nexusai.* TO 'nexusai'@'localhost';
 
 将 `UPLOAD_DIR` 设置为项目目录内的绝对路径或保留默认的 `backend/uploads`。应用与工作进程使用相同配置。
 
-## 启动
+## 一键启动与关闭
+
+1. 保留已有的 `backend/.env`，确认数据库、Redis、Qdrant 和 Ollama 使用本机地址。
+2. 双击根目录的 `start.bat`。脚本检查端口，复用已通过检查的服务，启动缺失的进程，在 API 启动前应用 Alembic 迁移，然后打开网页。
+3. 双击 `stop.bat`。脚本按依赖顺序关闭本项目启动的进程。复用的服务继续运行，业务数据留在原目录。
+
+脚本支持从任意工作目录调用。命令行可用 `start.bat --no-browser` 只启动服务。日志和启动记录位于 `.data/windows/launcher`。遇到端口冲突或旧工作进程时，脚本会停止本次启动并提示检查，避免误停其他进程。
+
+使用现有便携工具时，脚本优先从 PATH 寻找程序，也支持通过当前终端的 `NEXUS_MYSQL_EXE`、`NEXUS_REDIS_EXE`、`NEXUS_QDRANT_EXE`、`NEXUS_OLLAMA_EXE` 和 `NEXUS_NODE_EXE` 指定路径。独立 MySQL 需要已初始化的数据目录和本地管理员密码文件，默认使用本项目已有的 `.data/integration-mysql` 和对应密码文件，可用 `NEXUS_MYSQL_DATA` 与 `NEXUS_MYSQL_ADMIN_FILE` 指定。Ollama 由脚本启动时使用现有的 `OLLAMA_MODELS` 或 `D:\Ollama\models`。
+
+## 单项开发启动
 
 每条命令使用独立终端。先迁移，再启动 API、文档工作进程和前端。
 
@@ -67,6 +77,9 @@ npm.cmd --prefix frontend run build
 
 ```env
 MODEL_LOCAL_ONLY=true
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_CONTEXT_TOKENS=4096
+OLLAMA_KEEP_ALIVE=3m
 LLM_BASE_URL=http://127.0.0.1:11434/v1
 LLM_API_KEY=ollama
 LLM_MODEL=qwen3:4b
@@ -83,4 +96,4 @@ SUMMARY_INTERMEDIATE_TOKENS=1000
 
 本地模式只接受回环 IP 的模型地址，模型请求直接连接 Ollama，并关闭模型调用的 LangSmith 跟踪。上述字符预算按实测 4096 token 的运行上下文设置。问答优先保留检索排名靠前的原文，总结按预算分段。
 
-如果 Ollama 的 `/api/show` 只报告 `think=true`，当前模型权重要求内部思考。保留 `LLM_REASONING_EFFORT` 为空，让服务把推理与最终答复分开。NexusAI 展示最终答复。支持关闭思考的模型才适用 `LLM_REASONING_EFFORT=none`。 [Ollama 思考控制](https://docs.ollama.com/capabilities/thinking)
+聊天开关使用 Ollama 原生 `think` 参数。支持开关的模型默认关闭。如果 `/api/show` 只报告 `think=true`，模型要求内部思考，界面会说明并折叠其思考内容。文档总结继续使用兼容接口，兼容接口的 `LLM_REASONING_EFFORT` 设置与聊天开关独立。 [Ollama 思考控制](https://docs.ollama.com/capabilities/thinking)

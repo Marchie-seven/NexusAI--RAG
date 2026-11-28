@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from time import monotonic
 
 import anyio
@@ -10,10 +10,13 @@ from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import AppError
 from app.rag.retrieval import INSUFFICIENT, InlineCitations, prompt, retrieve
+from app.schemas.api import GenerationMetrics
 from app.services.conversations import GENERATION_TIMEOUT, Generation, finish, is_active
 
 logger = logging.getLogger("nexusai.stream")
 KEEPALIVE = ": keep-alive\n\n"
+GENERAL_SYSTEM = "你是 NexusAI 学习助手，用中文清楚回答当前问题。需要时用 Markdown 和代码块。"
+THINKING_LIMIT = 16000
 
 
 def event(name: str, data=None):
@@ -28,22 +31,61 @@ def response(events):
 
 
 async def tokens(app, generation, state):
-    sources = await retrieve(app, generation.user_id, generation.kb_id, generation.question.content, generation.history)
-    messages, sources = prompt(generation.question.content, generation.history, sources, app.settings.rag_input_chars)
-    if not sources:
-        yield INSUFFICIENT
-        return
-    citations = state["inline"] = InlineCitations(sources)
-    model = app.providers.chat()
-    async for fragment in model.astream(messages):
-        if text := citations.append(fragment.text):
-            yield text
-    if text := citations.append("", final=True):
-        yield text
+    citations = None
+    question = generation.question.content
+    if generation.mode == "rag":
+        yield "phase", {"stage": "retrieving"}
+        started = monotonic()
+        sources = await retrieve(app, generation.user_id, generation.kb_id, question, generation.history)
+        state["retrieval_ms"] = round((monotonic() - started) * 1000, 2)
+        prompt_messages, sources = prompt(question, generation.history, sources, app.settings.rag_input_chars)
+        if not sources:
+            yield "delta", {"text": INSUFFICIENT}
+            return
+        citations = state["inline"] = InlineCitations(sources)
+        messages = [
+            {"role": role, "content": message.content}
+            for role, message in zip(("system", "user"), prompt_messages, strict=True)
+        ]
+    else:
+        history = generation.history.copy()
+        budget = app.settings.rag_input_chars or 2750
+        remaining = budget - len(GENERAL_SYSTEM) - len(question)
+        while history and (sum(len(turn["content"]) + 16 for turn in history) > remaining or history[0]["role"] != "user"):
+            history.pop(0)
+        messages = [{"role": "system", "content": GENERAL_SYSTEM}, *history, {"role": "user", "content": question}]
+
+    yield "phase", {"stage": "waiting_model"}
+    if app.ollama:
+        _, show = await run_in_threadpool(app.ollama.chat_model, generation.model)
+        state["model"] = generation.model
+        async with aclosing(app.ollama.stream(generation.model, messages, generation.thinking, show)) as chunks:
+            async for chunk in chunks:
+                if chunk.enabled is not None:
+                    state["thinking_enabled"] = chunk.enabled
+                if chunk.thinking:
+                    yield "thinking", {"text": chunk.thinking}
+                if text := citations.append(chunk.content) if citations else chunk.content:
+                    yield "delta", {"text": text}
+                if chunk.metrics:
+                    state["metrics"] = chunk.metrics
+                    state["model"] = chunk.metrics.model or state["model"]
+    else:
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+        types = {"system": SystemMessage, "user": HumanMessage, "assistant": AIMessage}
+        state["model"] = generation.model
+        model = app.providers.chat()
+        async for fragment in model.astream([types[item["role"]](content=item["content"]) for item in messages]):
+            if text := citations.append(fragment.text) if citations else fragment.text:
+                yield "delta", {"text": text}
+    if citations and (text := citations.append("", final=True)):
+        yield "delta", {"text": text}
 
 
 async def answer_events(app, generation: Generation):
     body = ""
+    thinking = ""
     state = {}
     status, error, code = "cancelled", None, None
     iterator = tokens(app, generation, state)
@@ -73,17 +115,24 @@ async def answer_events(app, generation: Generation):
                     break
             if done:
                 try:
-                    delta = pending.result()
+                    kind, payload = pending.result()
                 except StopAsyncIteration:
+                    if not body.strip():
+                        raise AppError(502, "empty_answer", "模型未返回最终答案，请重新生成")
                     status = "completed"
                     break
-                if not delta:
-                    pending = asyncio.create_task(next_delta())
-                    continue
-                body += delta
-                if len(body) > 30000:
-                    raise AppError(502, "response_too_long", "模型回答超过长度限制")
-                yield event("delta", {"text": delta})
+                if kind == "delta":
+                    body += payload["text"]
+                    if len(body) > 30000:
+                        raise AppError(502, "response_too_long", "模型回答超过长度限制")
+                elif kind == "thinking":
+                    part = payload["text"][:THINKING_LIMIT - len(thinking)]
+                    thinking += part
+                    if not part:
+                        pending = asyncio.create_task(next_delta())
+                        continue
+                    payload = {"text": part}
+                yield event(kind, payload)
                 pending = asyncio.create_task(next_delta())
                 last_ping = now
             elif now - last_ping >= 10:
@@ -104,9 +153,15 @@ async def answer_events(app, generation: Generation):
                     await pending
             await iterator.aclose()
             sources = state["inline"].citations() if "inline" in state else []
-            if status == "completed" and not sources:
+            if generation.mode == "rag" and status == "completed" and not sources:
                 body = INSUFFICIENT
-            saved = await run_in_threadpool(finish, app, generation, status, body, sources, error)
+            metrics = state.get("metrics") or GenerationMetrics(model=state.get("model"))
+            metrics.elapsed_ms = round((monotonic() - started) * 1000, 2)
+            metrics.retrieval_ms = state.get("retrieval_ms")
+            saved = await run_in_threadpool(
+                finish, app, generation, status, body, sources, error,
+                state.get("model"), thinking, state.get("thinking_enabled"), metrics,
+            )
 
     if error and saved is not None and saved.status == "failed":
         yield event("error", {"code": code, "message": error})

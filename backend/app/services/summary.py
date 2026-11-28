@@ -36,6 +36,8 @@ def store(app, user_id, document_id, content):
     with app.sessions.begin() as db:
         document = owned_document(db, user_id, document_id, lock=True)
         document.summary, document.summarized_at = content, utcnow()
+        db.flush()
+        db.refresh(document, attribute_names=["summarized_at"])
         return SummaryView(content=document.summary, summarized_at=document.summarized_at)
 
 

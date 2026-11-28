@@ -150,13 +150,48 @@ test('浏览器整合流程：账户、知识库、上传、问答、总结与�
   await click('确认删除')
   await page.getByRole('heading', { name: '还没有历史对话' }).waitFor()
 
+  const catalog = {
+    connected: true,
+    default_model: 'qwen3:4b',
+    models: [
+      { name: 'qwen3:4b', chat: true, thinking: 'required', parameter_size: '4.0B', size_bytes: 2560 * 1024 ** 2 },
+      { name: 'bge-m3:latest', embedding: true, chat: false, thinking: 'unsupported' },
+    ],
+  }
+  await page.route(/\/api\/v1\/models(?:\?.*)?$/, route => route.fulfill({ json: { success: true, data: catalog } }))
+  await page.route(/\/api\/v1\/models\/status(?:\?.*)?$/, route => route.fulfill({
+    json: { success: true, data: { ...catalog, running: [], last_generation: null } },
+  }))
+  await nav('智能问答')
+  await click('刷新本地模型')
+  const modelPicker = page.getByRole('combobox', { name: '对话模型' })
+  await modelPicker.getByRole('option', { name: 'qwen3:4b', exact: true }).waitFor({ state: 'attached' })
+  assert.deepEqual(await modelPicker.locator('option').allTextContents(), ['qwen3:4b'])
+  await page.getByText('此模型始终使用内部思考，Ollama 仅支持开启。', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('checkbox', { name: '深度思考' }).isDisabled(), true)
+
+  await nav('系统设置')
+  await page.getByRole('link', { name: '本地模型管理', exact: true }).click()
+  await page.getByText(/4\.0B · 文件 2560\.0 MB/).waitFor()
   await nav('系统设置')
   await page.getByRole('group', { name: '选择主题' }).getByRole('button', { name: '浅色模式' }).click()
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'light')
   await page.setViewportSize({ width: 390, height: 844 })
   await screenshot('04-mobile-settings.png')
+  let releaseProfile
+  const profileReady = new Promise(resolve => { releaseProfile = resolve })
+  await page.route('**/api/v1/auth/me', async route => {
+    await profileReady
+    await route.continue()
+  }, { times: 1 })
   await click('打开导航')
   await page.getByRole('link', { name: /测试学员/ }).click()
+  try {
+    await page.getByRole('main').getByRole('heading', { name: '正在加载', exact: true }).waitFor()
+    assert.equal(await page.getByLabel('显示名称').count(), 0)
+  } finally {
+    releaseProfile()
+  }
   await page.getByLabel('显示名称').fill('更新昵称')
   await click('保存资料')
   await page.getByText('个人信息已保存。').waitFor()
@@ -184,4 +219,107 @@ test('浏览器整合流程：账户、知识库、上传、问答、总结与�
   await page.getByRole('dialog').getByRole('button', { name: '退出登录', exact: true }).click()
   await page.getByRole('heading', { name: '欢迎回来' }).waitFor()
   assert.deepEqual(errors, [])
+})
+
+test('长回答可滚动，流式输出尊重手动上滑', { timeout: 30000 }, async (t) => {
+  const browser = await launchBrowser()
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } })
+  const chatId = 'scroll-test'
+  const chat = { id: chatId, mode: 'general', title: '滚动回归', model: 'qwen3:4b' }
+  const sample = {
+    conversation_id: chatId, status: 'completed', citations: [], created_at: '2026-11-28T00:00:00Z',
+  }
+  const paragraph = '这段学习笔记用于验证多屏回答。它提供足够的内容来检查滚动位置。'
+  const previousAnswer = Array.from({ length: 35 }, (_, i) => `${i + 1}\. ${paragraph}\n\n`).join('')
+  const items = [
+    { ...sample, id: 'previous-question', role: 'user', sequence: 1, content: '请整理笔记' },
+    { ...sample, id: 'previous-answer', role: 'assistant', sequence: 2, content: previousAnswer },
+  ]
+  await page.route('**/api/v1/**', (route) => {
+    const path = new URL(route.request().url()).pathname.slice('/api/v1'.length)
+    let data = { items: [], total: 0 }
+    if (path === '/auth/me') data = { id: 'scroll-user', display_name: '滚动测试', email: 'scroll@example.com' }
+    else if (path === '/models') data = { connected: true, default_model: chat.model, models: [] }
+    else if (path === '/conversations') data = { items: [chat], total: 1 }
+    else if (path === `/conversations/${chatId}`) data = chat
+    else if (path === `/conversations/${chatId}/messages`) data = { items, total: items.length }
+    return route.fulfill({ json: { success: true, data } })
+  })
+  await page.addInitScript(() => {
+    sessionStorage.setItem('nexusai.access', 'browser-scroll-test')
+    const fetch = window.fetch.bind(window)
+    window.fetch = (url, options) => {
+      if (!String(url).endsWith('/messages/stream')) return fetch(url, options)
+      const body = new ReadableStream({
+        start(stream) {
+          const encoder = new TextEncoder()
+          window.pushChatEvent = (name, data) => {
+            stream.enqueue(encoder.encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`))
+            if (name === 'done') stream.close()
+          }
+        },
+      })
+      return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }))
+    }
+  })
+
+  const base = process.env.NEXUS_E2E_URL || 'http://127.0.0.1:4173'
+  const messageArea = page.locator('.chat-scroll')
+  const composer = page.locator('.composer')
+  const input = page.getByRole('textbox', { name: '输入学习问题' })
+  const jump = page.getByRole('button', { name: '跳到最新消息' })
+  const waitForBottom = async () => {
+    await page.waitForFunction(
+      area => area.scrollHeight > area.clientHeight && area.scrollHeight - area.clientHeight - area.scrollTop < 2,
+      await messageArea.elementHandle(),
+    )
+  }
+  const checkViewport = async () => {
+    const composerBox = await composer.boundingBox()
+    const areaBox = await messageArea.boundingBox()
+    assert.ok(areaBox.height > 0 && areaBox.y + areaBox.height <= composerBox.y)
+    assert.ok(composerBox.y + composerBox.height <= page.viewportSize().height, '输入框应完整位于视口中')
+    assert.equal(await page.locator('.workspace-main').evaluate(main => main.scrollHeight - main.clientHeight), 0)
+    assert.equal(await messageArea.evaluate(area => getComputedStyle(area).overflowY), 'scroll')
+  }
+  const push = (name, data) => page.evaluate(([event, payload]) => window.pushChatEvent(event, payload), [name, data])
+
+  await page.goto(`${base}/chat/${chatId}`)
+  await page.getByText('请整理笔记', { exact: true }).waitFor()
+  await checkViewport()
+  await waitForBottom()
+  await input.fill('继续补充')
+  await page.getByRole('button', { name: '发送问题' }).click()
+  await page.waitForFunction(() => typeof window.pushChatEvent === 'function')
+  const question = { ...sample, id: 'new-question', role: 'user', sequence: 3, content: '继续补充' }
+  const answer = { ...sample, id: 'new-answer', role: 'assistant', sequence: 4, content: '', status: 'generating' }
+  const first = '补充第一段\n\n' + previousAnswer
+  const second = '\n\n补充第二段\n\n' + previousAnswer
+  const third = '\n\n补充第三段\n\n' + previousAnswer
+  await push('start', { question, answer })
+  await push('delta', { text: first })
+  await page.getByText('补充第一段', { exact: true }).waitFor()
+  await waitForBottom()
+  await checkViewport()
+
+  await messageArea.hover()
+  await page.mouse.wheel(0, -40)
+  await jump.waitFor()
+  const readingTop = await messageArea.evaluate(area => area.scrollTop)
+  await push('delta', { text: second })
+  await page.getByText('补充第二段', { exact: true }).waitFor()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  assert.equal(await messageArea.evaluate(area => area.scrollTop), readingTop)
+
+  await jump.click()
+  await waitForBottom()
+  await push('delta', { text: third })
+  await page.getByText('补充第三段', { exact: true }).waitFor()
+  await waitForBottom()
+  await push('done', { message: { ...answer, content: first + second + third, status: 'completed' } })
+  await page.getByRole('button', { name: '发送问题' }).waitFor()
+  await waitForBottom()
+  await page.setViewportSize({ width: 390, height: 680 })
+  await checkViewport()
 })

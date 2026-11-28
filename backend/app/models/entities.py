@@ -37,6 +37,7 @@ class User(Identified, Updated, Base):
     display_name: Mapped[str] = mapped_column(String(80))
     password_hash: Mapped[str] = mapped_column(String(255))
     knowledge_revision: Mapped[int] = mapped_column(Integer, default=0)
+    preferred_model: Mapped[str | None] = mapped_column(String(180))
 
     knowledge_bases: Mapped[list["KnowledgeBase"]] = relationship(
         back_populates="owner", cascade="all, delete-orphan", passive_deletes=True
@@ -122,6 +123,8 @@ class Conversation(Identified, Updated, Base):
         ForeignKey("knowledge_bases.id", ondelete="SET NULL"), index=True
     )
     title: Mapped[str] = mapped_column(String(120), default="新对话")
+    mode: Mapped[str] = mapped_column(String(12), default="rag", server_default="rag")
+    model: Mapped[str | None] = mapped_column(String(180))
     next_sequence: Mapped[int] = mapped_column(Integer, default=0)
 
     owner: Mapped[User] = relationship(back_populates="conversations", foreign_keys=[user_id])
@@ -147,6 +150,10 @@ class Message(Identified, Updated, Base):
     error_message: Mapped[str | None] = mapped_column(String(500))
     generation_id: Mapped[str | None] = mapped_column(String(36))
     lease_until: Mapped[datetime | None] = mapped_column(DateTime)
+    model: Mapped[str | None] = mapped_column(String(180))
+    thinking: Mapped[str | None] = mapped_column(LargeText)
+    thinking_enabled: Mapped[bool | None]
+    metrics: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
 

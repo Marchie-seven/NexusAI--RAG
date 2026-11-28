@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   ArrowDown, ArrowRight, ArrowUp, BookOpen, Braces, Check, ChevronRight, Copy, FileText, GraduationCap,
-  Layers3, LoaderCircle, RotateCcw, Sparkles, Square,
+  Brain, Layers3, LoaderCircle, RefreshCw, RotateCcw, Sparkles, Square,
 } from '@lucide/vue'
 import { api } from '../api'
 import { messageOf } from '../api/client'
@@ -13,16 +13,22 @@ import KnowledgeSelect from '../components/KnowledgeSelect.vue'
 import MarkdownText from '../components/MarkdownText.vue'
 import Modal from '../components/Modal.vue'
 import { useKnowledgeOptions } from '../composables/knowledge'
-import { useActivity, useAlerts, useAuth } from '../stores'
-import type { ChatEvent, Citation, Conversation, Message } from '../types'
+import { useActivity, useAlerts, useAuth, useLocalModels } from '../stores'
+import type { ChatEvent, ChatMode, Citation, Conversation, Message } from '../types'
 
 const route = useRoute()
 const router = useRouter()
 const activity = useActivity()
 const alerts = useAlerts()
 const auth = useAuth()
+const models = useLocalModels()
 const { bases, loading: basesLoading, error: basesError, load: loadBases } = useKnowledgeOptions()
 const selected = ref('')
+const mode = ref<ChatMode>('rag')
+const thinking = ref(false)
+const modelChoice = ref('')
+const savingModel = ref(false)
+const phase = ref('')
 const conversation = ref<Conversation | null>(null)
 const messages = ref<Message[]>([])
 const total = ref(0)
@@ -42,11 +48,28 @@ const copied = ref('')
 const activeMessage = computed(() => messages.value.findLast((message) =>
   message.status === 'generating' || message.status === 'stopping'))
 const latestAnswer = computed(() => messages.value.findLast((message) => message.role === 'assistant'))
-const disabled = computed(() => loading.value || !!error.value || !selected.value || sending.value || !!activeMessage.value)
+const disabled = computed(() => loading.value || savingModel.value || !!error.value ||
+  (mode.value === 'rag' && !selected.value) || sending.value || !!activeMessage.value)
+const chatModels = computed(() => models.catalog?.models.filter(model => model.chat) || [])
+const fallbackModel = computed(() => models.catalog?.default_model || '')
+const modelName = computed(() => conversation.value
+  ? conversation.value.model || fallbackModel.value
+  : modelChoice.value || models.catalog?.preferred_model || fallbackModel.value)
+const modelInfo = computed(() => chatModels.value.find(model => model.name === modelName.value))
+const thinkHint = computed(() => {
+  if (modelInfo.value?.thinking === 'required') return '此模型始终使用内部思考，Ollama 仅支持开启。'
+  if (modelInfo.value?.thinking === 'unsupported') return '所选模型不支持思考模式'
+  if (modelInfo.value?.thinking !== 'toggle') return '思考控制暂不可用'
+  return ''
+})
 const suggestions = [
   { title: '梳理核心概念', text: '总结这份资料的三个核心概念，并解释它们之间的关系。', icon: Layers3 },
   { title: '用例子解释', text: '挑一个最重要的概念，用一个易懂的例子解释它。', icon: Braces },
   { title: '制定复习提纲', text: '根据资料整理一份复习提纲，按重要程度排列。', icon: GraduationCap },
+]
+const generalSuggestions = [
+  { title: '解释一个概念', text: '用一个易懂的例子解释什么是机会成本。', icon: Braces },
+  { title: '整理学习计划', text: '帮我设计一个七天的复习计划。', icon: GraduationCap },
 ]
 const greeting = computed(() => auth.user?.display_name ? '你好，' + auth.user.display_name : '你好，今天想学什么？')
 let controller: AbortController | null = null
@@ -54,6 +77,9 @@ let request = 0
 let poll: number | undefined
 let polling = false
 let disposed = false
+let scrollFrame = 0
+let previousScrollTop = 0
+let basesReady = false
 
 function storeSelection() {
   if (selected.value) activity.activeKnowledge = selected.value
@@ -61,22 +87,60 @@ function storeSelection() {
 
 async function reloadBases() {
   await loadBases()
+  basesReady = !basesError.value
   if (!conversation.value && !selected.value) {
     selected.value = bases.value.some((kb) => kb.id === activity.activeKnowledge)
       ? activity.activeKnowledge : bases.value[0]?.id || ''
   }
 }
 
+function switchMode(next: ChatMode) {
+  if (next === mode.value) return
+  mode.value = next
+  thinking.value = false
+  if (conversation.value) void router.push({ name: 'chat', params: { id: '' } })
+  else void openChat('')
+  if (next === 'rag' && !basesReady && !basesLoading.value) void reloadBases()
+}
+
+async function changeModel(event: Event) {
+  const choice = (event.target as HTMLSelectElement).value
+  if (!choice || savingModel.value || sending.value || activeMessage.value || choice === modelName.value) return
+  const previous = modelChoice.value
+  modelChoice.value = choice
+  thinking.value = false
+  savingModel.value = true
+  try {
+    await api.modelPreference(choice)
+    if (models.catalog) models.catalog.preferred_model = choice
+    if (conversation.value) await router.push({ name: 'chat', params: { id: '' } })
+  } catch (cause) {
+    modelChoice.value = previous
+    alerts.show(messageOf(cause), true)
+  } finally {
+    savingModel.value = false
+  }
+}
+
 function onScroll() {
   const area = scrollArea.value
-  if (area) atBottom.value = area.scrollHeight - area.scrollTop - area.clientHeight < 105
+  if (!area) return
+  const top = area.scrollTop
+  if (area.scrollHeight - top - area.clientHeight < 2) atBottom.value = true
+  else if (top < previousScrollTop) atBottom.value = false
+  previousScrollTop = top
 }
 
 async function scrollBottom(force = false) {
-  if (!atBottom.value && !force) return
   await nextTick()
   const area = scrollArea.value
-  if (area) area.scrollTop = area.scrollHeight
+  if (!area) return
+  if (!force) {
+    onScroll()
+    if (!atBottom.value) return
+  }
+  area.scrollTop = area.scrollHeight
+  previousScrollTop = area.scrollTop
   atBottom.value = true
 }
 
@@ -85,8 +149,14 @@ async function openChat(id: string) {
   const current = ++request
   controller?.abort()
   controller = null
+  cancelAnimationFrame(scrollFrame)
+  scrollFrame = 0
+  previousScrollTop = 0
+  atBottom.value = true
   sending.value = stopping.value = loadingEarlier.value = false
   conversation.value = null
+  thinking.value = false
+  phase.value = ''
   messages.value = []
   total.value = 0
   historyPage.value = 1
@@ -99,10 +169,13 @@ async function openChat(id: string) {
     const [chat, page] = await Promise.all([api.conversation(id), api.messages(id)])
     if (current !== request) return
     conversation.value = chat
+    mode.value = chat.mode
+    if (chat.mode === 'rag' && !basesReady && !basesLoading.value) void reloadBases()
     selected.value = chat.knowledge_base_id || ''
     storeSelection()
     messages.value = page.items
     total.value = page.total
+    loading.value = false
     await scrollBottom(true)
   } catch (cause) {
     if (current === request) error.value = messageOf(cause)
@@ -148,16 +221,18 @@ async function refreshActive(id: string, force = false) {
 }
 
 onMounted(() => {
-  void reloadBases()
+  if (mode.value === 'rag') void reloadBases()
+  void models.load()
   poll = window.setInterval(() => {
     if (conversation.value) void refreshActive(conversation.value.id)
-  }, 2300)
+  }, 4000)
 })
 onBeforeUnmount(() => {
   disposed = true
   request++
   controller?.abort()
   window.clearInterval(poll)
+  cancelAnimationFrame(scrollFrame)
 })
 
 async function loadEarlier() {
@@ -191,10 +266,14 @@ async function submit(regenerate = false) {
   sending.value = true
   stopping.value = false
   streamError.value = ''
+  phase.value = mode.value === 'rag' ? '正在检索资料' : '正在等待模型'
   let id = conversation.value?.id
   try {
     if (!id) {
-      const created = await api.createConversation(selected.value)
+      const created = await api.createConversation({
+        mode: mode.value, knowledge_base_id: mode.value === 'rag' ? selected.value : null,
+        model: modelName.value || undefined,
+      })
       if (disposed || controller !== generation) return
       conversation.value = created
       id = created.id
@@ -202,7 +281,7 @@ async function submit(regenerate = false) {
     }
     if (controller !== generation) return
     await scrollBottom(true)
-    await api.send(id, content, generation.signal, (event: ChatEvent) => {
+    await api.send(id, content, thinking.value, generation.signal, (event: ChatEvent) => {
       if (controller !== generation) return
       if (event.name === 'start') {
         const isNew = !messages.value.some((item) => item.id === event.data.question.id)
@@ -211,14 +290,23 @@ async function submit(regenerate = false) {
         if (isNew) total.value += 2
         if (!regenerate) draft.value = ''
       } else if (event.name === 'delta' && activeMessage.value) {
+        phase.value = '生成中'
         activeMessage.value.content += event.data.text
+      } else if (event.name === 'thinking' && activeMessage.value) {
+        phase.value = '正在思考'
+        activeMessage.value.thinking = (activeMessage.value.thinking || '') + event.data.text
+      } else if (event.name === 'phase') {
+        phase.value = event.data.stage === 'retrieving' ? '正在检索资料' : '正在等待模型'
       } else if (event.name === 'error') {
         streamError.value = event.data.message
       } else if (event.name === 'done') {
         if (event.data.message) merge(event.data.message)
         else streamError.value = '回答已停止，对话可能已被删除。'
       }
-      void scrollBottom()
+      if (!scrollFrame) scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = 0
+        void scrollBottom()
+      })
     })
   } catch (cause) {
     if (controller === generation && !generation.signal.aborted) streamError.value = messageOf(cause)
@@ -230,7 +318,6 @@ async function submit(regenerate = false) {
         void refreshActive(id, !!activeMessage.value || generation.signal.aborted)
         void activity.refresh()
       }
-      void reloadBases()
       await nextTick()
       input.value?.focus({ preventScroll: true })
     }
@@ -286,10 +373,10 @@ async function copy(message: Message) {
 
 <template>
   <Teleport to="#page-tools" defer>
-    <KnowledgeSelect v-model="selected" :bases="bases" :loading="basesLoading" :disabled="!!conversation || sending" />
+    <KnowledgeSelect v-if="mode === 'rag'" v-model="selected" :bases="bases" :loading="basesLoading" :disabled="!!conversation || sending" />
   </Teleport>
   <section class="chat-view">
-    <div ref="scrollArea" class="chat-scroll" @scroll.passive="onScroll">
+    <div ref="scrollArea" class="chat-scroll" role="region" aria-label="聊天消息" tabindex="0" @scroll.passive="onScroll">
       <EmptyState v-if="loading" loading />
       <EmptyState v-else-if="error" title="无法打开对话" :text="error" error>
         <button class="button secondary" @click="openChat(String(route.params.id || ''))">重试</button>
@@ -302,9 +389,9 @@ async function copy(message: Message) {
           <BrandMark :size="35" />
         </div>
         <h1>{{ greeting }}</h1>
-        <p>在你的知识库里提问，每个有依据的回答都能追溯到原文。</p>
+        <p>{{ mode === 'rag' ? '在你的知识库里提问，查看参与回答的原文。' : '向本地模型提问，也可以接着上一轮继续讨论。' }}</p>
         <div class="prompt-cards">
-          <button v-for="item in suggestions" :key="item.title" class="prompt-card" @click="chooseSuggestion(item.text)">
+          <button v-for="item in mode === 'rag' ? suggestions : generalSuggestions" :key="item.title" class="prompt-card" @click="chooseSuggestion(item.text)">
             <component :is="item.icon" :size="19" :stroke-width="1.8" />
             <span>{{ item.title }}</span><ArrowRight :size="15" class="prompt-arrow" />
           </button>
@@ -321,11 +408,15 @@ async function copy(message: Message) {
           <div class="message-inner">
             <template v-if="message.role === 'user'"><p class="user-bubble">{{ message.content }}</p></template>
             <template v-else>
-              <div class="message-label">NexusAI</div>
+              <div class="message-label">NexusAI <span v-if="message.model" class="muted compact">{{ message.model }}</span></div>
+              <details v-if="message.thinking" class="thought-panel">
+                <summary><Brain :size="15" /> 模型思考</summary>
+                <pre>{{ message.thinking }}</pre>
+              </details>
               <MarkdownText v-if="message.content" :content="message.content" />
               <div v-if="message.status === 'generating' || message.status === 'stopping'" class="thinking" role="status">
                 <span class="thinking-dots"><i></i><i></i><i></i></span>
-                {{ message.status === 'stopping' || stopping ? '正在停止' : message.content ? '生成中' : '正在检索资料' }}
+                {{ message.status === 'stopping' || stopping ? '正在停止' : message.content ? '生成中' : phase || '正在等待模型' }}
               </div>
               <p v-if="message.error_message" class="inline-error">{{ message.error_message }}</p>
               <p v-else-if="message.status === 'cancelled'" class="muted compact">已停止生成</p>
@@ -343,7 +434,7 @@ async function copy(message: Message) {
                 <button v-if="message.content" class="icon-button small" :aria-label="copied === message.id ? '已复制' : '复制回答'" title="复制回答" @click="copy(message)">
                   <Check v-if="copied === message.id" :size="16" /><Copy v-else :size="16" />
                 </button>
-                <button v-if="message.id === latestAnswer?.id && selected" class="icon-button small" aria-label="重新生成" title="重新生成"
+                <button v-if="message.id === latestAnswer?.id && (mode === 'general' || selected)" class="icon-button small" aria-label="重新生成" title="重新生成"
                   :disabled="disabled" @click="submit(true)"><RotateCcw :size="16" /></button>
               </div>
             </template>
@@ -351,23 +442,41 @@ async function copy(message: Message) {
         </article>
       </div>
     </div>
-    <div v-if="!atBottom && messages.length" class="jump-wrap">
-      <button class="icon-button jump-button" aria-label="跳到最新消息" @click="scrollBottom(true)"><ArrowDown :size="18" /></button>
-    </div>
     <div class="composer-area">
+      <div v-if="!atBottom && messages.length" class="jump-wrap">
+        <button class="icon-button jump-button" aria-label="跳到最新消息" @click="scrollBottom(true)"><ArrowDown :size="18" /></button>
+      </div>
       <div v-if="streamError" class="inline-error composer-notice" role="alert">{{ streamError }}</div>
-      <div v-if="basesError" class="inline-error composer-notice" role="alert">{{ basesError }} <button class="text-link" @click="reloadBases">重新加载</button></div>
-      <div v-else-if="conversation && !conversation.knowledge_base_id" class="composer-notice muted">
+      <div v-if="mode === 'rag' && basesError" class="inline-error composer-notice" role="alert">{{ basesError }} <button class="text-link" @click="reloadBases">重新加载</button></div>
+      <div v-else-if="mode === 'rag' && conversation && !conversation.knowledge_base_id" class="composer-notice muted">
         关联的知识库已删除。<RouterLink class="text-link" :to="{ name: 'chat', params: { id: '' } }">开始新对话</RouterLink>
       </div>
-      <div v-else-if="!basesLoading && !bases.length" class="composer-notice muted">
+      <div v-else-if="mode === 'rag' && !basesLoading && !bases.length" class="composer-notice muted">
         <BookOpen :size="16" /> 要开始提问，请先<RouterLink class="text-link" :to="{ name: 'knowledge', query: { create: '1' } }">创建知识库</RouterLink>并上传资料。
       </div>
       <form class="composer" @submit.prevent="submit()">
         <textarea ref="input" v-model="draft" maxlength="2000" rows="2" aria-label="输入学习问题" placeholder="输入你想了解的问题…"
-          :disabled="loading || !!error || !!conversation && !conversation.knowledge_base_id" @keydown.enter="onEnter" />
+          :disabled="loading || !!error || mode === 'rag' && !!conversation && !conversation.knowledge_base_id" @keydown.enter="onEnter" />
         <div class="composer-controls">
-          <span class="composer-mode"><Sparkles :size="15" /> 基于知识库回答</span>
+          <div class="composer-tools">
+            <div class="mode-tabs" aria-label="对话模式">
+              <button type="button" :aria-pressed="mode === 'general'" :disabled="sending || !!activeMessage" @click="switchMode('general')"><Sparkles :size="14" />普通对话</button>
+              <button type="button" :aria-pressed="mode === 'rag'" :disabled="sending || !!activeMessage" @click="switchMode('rag')"><BookOpen :size="14" />知识库问答</button>
+            </div>
+            <label class="model-picker">
+              <span class="sr-only">对话模型</span>
+              <select :value="modelName" :disabled="sending || !!activeMessage || savingModel || models.loading"
+                :title="conversation ? '切换模型将开启新对话' : ''" @change="changeModel">
+                <option v-if="!modelInfo" :value="modelName">{{ modelName || '默认模型' }}</option>
+                <option v-for="model in chatModels" :key="model.name" :value="model.name">{{ model.name }}</option>
+              </select>
+            </label>
+            <button type="button" class="icon-button small" aria-label="刷新本地模型" title="刷新本地模型" :disabled="models.loading || sending" @click="models.load(true)"><RefreshCw :size="15" /></button>
+            <label class="thinking-toggle" :title="thinkHint">
+              <input v-model="thinking" type="checkbox" :disabled="!!thinkHint || sending || !!activeMessage">
+              <Brain :size="15" /> 深度思考
+            </label>
+          </div>
           <div class="compose-actions">
             <span v-if="draft.length > 1800" class="muted compact">{{ draft.length }}/2000</span>
             <button v-if="sending || activeMessage" type="button" class="button stop-button" aria-label="停止生成"
@@ -378,6 +487,9 @@ async function copy(message: Message) {
           </div>
         </div>
       </form>
+      <p v-if="thinkHint || models.error || models.catalog?.error" class="composer-foot">
+        {{ models.error || models.catalog?.error || thinkHint }}
+      </p>
       <p class="composer-foot">AI 回答可能有误，请核对原文。<span> · </span><RouterLink :to="{ name: 'settings', hash: '#privacy' }">资料如何使用</RouterLink></p>
     </div>
     <Modal v-if="citation" :title="'原文片段 · ' + citation.number" wide @close="citation = undefined">

@@ -58,6 +58,10 @@ def test_real_stack_ingestion_cache_chat_and_vector_cleanup():
             assert TEXT in answer["citations"][0]["excerpt"]
             insufficient = events(ask(client, headers, chat, "宇宙弦是什么？"))
             assert "资料不足" in insufficient[-1][1]["message"]["content"]
+            summary_path = path + "/summary"
+            summary = events(client.post(summary_path, headers=headers))[-1][1]["summary"]
+            assert summary["content"] and summary["summarized_at"]
+            assert data(client.get(summary_path, headers=headers)) == summary
             assert not data(client.delete(path, headers=headers))["cleanup_pending"]
             assert vectors.count(collection, count_filter=scope, exact=True).count == 0
             assert data(client.get(kb_path, headers=headers))["items"][0]["file_count"] == 0

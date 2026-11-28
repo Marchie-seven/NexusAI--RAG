@@ -17,6 +17,7 @@ export const router = createRouter({
         { path: 'documents', name: 'documents', component: () => import('../views/DocumentsView.vue'), meta: { title: '文件管理' } },
         { path: 'history', name: 'history', component: () => import('../views/HistoryView.vue'), meta: { title: '历史对话' } },
         { path: 'settings', name: 'settings', component: () => import('../views/SettingsView.vue'), meta: { title: '系统设置' } },
+        { path: 'settings/models', name: 'local-models', component: () => import('../views/LocalModelsView.vue'), meta: { title: '本地模型管理' } },
         { path: 'profile', name: 'profile', component: () => import('../views/ProfileView.vue'), meta: { title: '个人中心' } },
       ],
     },

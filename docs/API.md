@@ -8,7 +8,7 @@
 
 | 方法与路径 | 输入 | 响应 |
 | --- | --- | --- |
-| GET `/health` | 无需登录 | `{status:"ok"}`，验证数据库可访问 |
+| GET `/health` | 无需登录 | `{status:"ok",instance}`，验证数据库及本地实例标识 |
 | POST `/auth/register` | `email, display_name, password` | 201，公开资料 |
 | POST `/auth/login` | `email, password` | `access_token, token_type, user` |
 | GET `/auth/me` | | `id, email, display_name, created_at` |
@@ -18,6 +18,16 @@
 | GET `/settings` | | `llm_model, embedding_model, llm_configured, embedding_configured, max_upload_size_mb` |
 
 登录凭据使用完整邮箱和密码。注册与登录统一去除邮箱首尾空白并转为小写。已注册的邮箱返回 HTTP 409 和错误码 `email_taken`，文案为“该邮箱已被注册”。
+
+## 本地模型
+
+| 方法与路径 | 输入 | 响应 |
+| --- | --- | --- |
+| GET `/models` | 可选 `refresh=true` | 连接状态、默认模型、当前用户的模型偏好及本地模型信息 |
+| PATCH `/models/preference` | `model` | 验证本地模型可对话后保存偏好 |
+| GET `/models/status` | 可选 `refresh=true` | 上述信息、Ollama 版本、运行中模型及当前用户最近的生成指标 |
+
+模型记录包含 `name, parameter_size, size_bytes, chat, embedding, thinking`。`thinking` 为 `toggle`、`required`、`unsupported` 或 `unknown`。运行状态字段为 `name, memory_bytes, vram_bytes, context_tokens`。缺失的指标返回 `null`。
 
 ## 知识库与文档
 
@@ -44,16 +54,18 @@
 | 方法与路径 | 输入 | 响应 |
 | --- | --- | --- |
 | GET `/conversations` | 分页 | 对话列表 |
-| POST `/conversations` | `knowledge_base_id, title?` | 201，对话 |
+| POST `/conversations` | `mode?, knowledge_base_id?, title?, model?` | 201，对话，包含模式和模型 |
 | GET `/conversations/{conversation_id}` | | 对话 |
 | PATCH `/conversations/{conversation_id}` | `title` | 更新后的对话 |
 | DELETE `/conversations/{conversation_id}` | | 删除该对话与消息 |
 | GET `/conversations/{conversation_id}/messages` | 分页 | 最新页优先，每页内按消息时间正序 |
-| POST `/conversations/{conversation_id}/messages/stream` | `content`，1 至 2000 字符 | SSE 回答 |
-| POST `/conversations/{conversation_id}/regenerate` | | SSE，用最近一轮问题重新生成 |
+| POST `/conversations/{conversation_id}/messages/stream` | `content` 1 至 2000 字符，可选 `thinking` 默认关闭 | SSE 回答 |
+| POST `/conversations/{conversation_id}/regenerate` | 可选 `{thinking}` | SSE，用最近一轮问题重新生成 |
 | POST `/conversations/{conversation_id}/messages/{message_id}/stop` | | 消息，活动生成进入 `stopping` |
 
-消息含 `id, conversation_id, sequence, role, status, content, citations, error_message, created_at, updated_at`。状态包括 `generating`、`stopping`、`completed`、`failed`、`cancelled`。每条引用含 `number, document_id, filename, chunk_id, chunk_index, page_number, excerpt, score`。
+`mode` 默认为 `rag`，需提供自己的知识库 ID。`general` 为普通对话，此时知识库留空。模式与模型在新建对话时确定。V1.0 对话通过增量迁移标记为 `rag`，当时未记录的模型字段留空。
+
+消息增加 `model, thinking, thinking_enabled, metrics`。指标包含 `prompt_tokens, output_tokens, tokens_per_second, load_ms, model_ms, first_answer_ms, retrieval_ms, elapsed_ms`。状态包括 `generating`、`stopping`、`completed`、`failed`、`cancelled`。每条引用包含文档和切片 ID、页码、原文及相似度。
 
 ## SSE
 
@@ -62,6 +74,8 @@
 | 流 | 事件 | 数据 |
 | --- | --- | --- |
 | 问答 | `start` | `{question, answer}`，包含双方消息对象 |
+| 问答 | `phase` | `{stage}`，`retrieving` 或 `waiting_model` |
+| 问答 | `thinking` | `{text}`，独立的思考内容 |
 | 问答 | `delta` | `{text}`，追加文本 |
 | 问答 | `done` | `{message}`，以此为最终内容和引用。生成记录被删除时为 `null` |
 | 总结 | `start` | `{sections_estimate}` |

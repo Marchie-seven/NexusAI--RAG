@@ -3,22 +3,35 @@ from sqlalchemy import func, select
 
 from app.core.database import utcnow
 from app.crud.ownership import owned_conversation, owned_kb
-from app.models import Conversation, Message
+from app.models import Conversation, Message, User
 from app.routers.dependencies import IdentityDep, PagingDep, RuntimeDep
 from app.schemas.api import (
-    ConversationCreate, ConversationUpdate, ConversationView, Envelope, MessageView, Page, Question, ResourceId,
+    ConversationCreate, ConversationUpdate, ConversationView, Envelope, GenerationOptions, MessageView, Page, Question, ResourceId,
 )
 from app.services import conversations, streaming
 
 router = APIRouter(prefix="/conversations", tags=["对话"])
-SSE = {200: {"content": {"text/event-stream": {}}, "description": "start → delta* → error? → done"}}
+SSE = {200: {"content": {"text/event-stream": {}}, "description": "start → phase/thinking/delta* → error? → done"}}
 
 
 @router.post("", response_model=Envelope[ConversationView], status_code=201)
 def create(body: ConversationCreate, app: RuntimeDep, identity: IdentityDep):
+    choice = body.model
+    if not choice and app.ollama:
+        with app.sessions() as db:
+            choice = db.scalar(select(User.preferred_model).where(User.id == identity.user_id))
+    if choice:
+        if app.ollama:
+            app.ollama.chat_model(choice)
+        elif choice != app.settings.llm_model:
+            raise conversations.unavailable_model()
     with app.sessions.begin() as db:
-        owned_kb(db, identity.user_id, body.knowledge_base_id, lock=True)
-        conversation = Conversation(user_id=identity.user_id, **body.model_dump())
+        if body.knowledge_base_id:
+            owned_kb(db, identity.user_id, body.knowledge_base_id, lock=True)
+        conversation = Conversation(
+            user_id=identity.user_id, **body.model_dump(exclude={"model"}),
+            model=choice or app.settings.llm_model or None,
+        )
         db.add(conversation)
         db.flush()
         return Envelope(data=ConversationView.model_validate(conversation))
@@ -84,13 +97,13 @@ def messages(conversation_id: ResourceId, app: RuntimeDep, identity: IdentityDep
 
 @router.post("/{conversation_id}/messages/stream", response_class=streaming.StreamingResponse, responses=SSE)
 def answer(conversation_id: ResourceId, body: Question, app: RuntimeDep, identity: IdentityDep):
-    generation = conversations.begin(app, identity.user_id, conversation_id, body.content)
+    generation = conversations.begin(app, identity.user_id, conversation_id, body.content, body.thinking)
     return streaming.response(streaming.answer_events(app, generation))
 
 
 @router.post("/{conversation_id}/regenerate", response_class=streaming.StreamingResponse, responses=SSE)
-def regenerate(conversation_id: ResourceId, app: RuntimeDep, identity: IdentityDep):
-    generation = conversations.begin(app, identity.user_id, conversation_id, None)
+def regenerate(conversation_id: ResourceId, app: RuntimeDep, identity: IdentityDep, body: GenerationOptions | None = None):
+    generation = conversations.begin(app, identity.user_id, conversation_id, None, body.thinking if body else None)
     return streaming.response(streaming.answer_events(app, generation))
 
 

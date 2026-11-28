@@ -1,5 +1,8 @@
+import hashlib
 import logging
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,11 +13,12 @@ from app.core.config import Settings, get_settings
 from app.core.errors import AppError, SafeErrors, install_error_handlers
 from app.core.runtime import Runtime
 from app.core.uploads import RequestLimit
-from app.routers import auth, conversations, documents, knowledge, summary
+from app.routers import auth, conversations, documents, knowledge, local_models, summary
 from app.routers.dependencies import IdentityDep, RuntimeDep
 from app.schemas.api import ConfigView, Envelope, HealthView
 
 logger = logging.getLogger("nexusai")
+INSTANCE = hashlib.sha256(os.path.normcase(str(Path(__file__).resolve().parents[2])).encode()).hexdigest()[:16]
 # Provider HTTP logs can contain deployment URLs or query parameters.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -34,7 +38,7 @@ def create_app(settings: Settings | None = None, runtime: Runtime | None = None)
             await resources.close()
 
     app = FastAPI(
-        title=settings.app_name, version="1.0.0", lifespan=lifespan,
+        title=settings.app_name, version="1.1.0", lifespan=lifespan,
         docs_url="/api/docs", redoc_url="/api/redoc", openapi_url="/api/openapi.json",
     )
     app.state.runtime = resources
@@ -54,7 +58,7 @@ def create_app(settings: Settings | None = None, runtime: Runtime | None = None)
                 connection.execute(text("SELECT 1"))
         except SQLAlchemyError as exc:
             raise AppError(503, "database_unavailable", "数据库暂不可用") from exc
-        return Envelope(data=HealthView(status="ok"))
+        return Envelope(data=HealthView(status="ok", instance=INSTANCE))
 
     @api.get("/settings", response_model=Envelope[ConfigView], tags=["系统"])
     def model_status(runtime: RuntimeDep, _identity: IdentityDep):
@@ -66,7 +70,7 @@ def create_app(settings: Settings | None = None, runtime: Runtime | None = None)
             max_upload_size_mb=runtime.settings.max_upload_size_mb,
         ))
 
-    for router in (auth.router, knowledge.router, documents.router, conversations.router, summary.router):
+    for router in (auth.router, knowledge.router, documents.router, conversations.router, summary.router, local_models.router):
         api.include_router(router)
     app.include_router(api)
     return app

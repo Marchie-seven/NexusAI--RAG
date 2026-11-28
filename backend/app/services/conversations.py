@@ -10,7 +10,7 @@ from app.crud.ownership import missing, owned_conversation, owned_kb
 from app.models import Conversation, Message
 from app.models.entities import new_id
 from app.rag.retrieval import MARKER
-from app.schemas.api import MessageView
+from app.schemas.api import GenerationMetrics, MessageView
 
 ACTIVE = ("generating", "stopping")
 GENERATION_TIMEOUT = 180
@@ -20,11 +20,18 @@ GENERATION_TIMEOUT = 180
 class Generation:
     user_id: str
     conversation_id: str
-    kb_id: str
+    kb_id: str | None
     generation_id: str
     question: MessageView
     answer: MessageView
     history: list[dict]
+    mode: str
+    model: str
+    thinking: bool
+
+
+def unavailable_model():
+    return AppError(422, "model_unavailable", "当前服务不支持所选对话模型")
 
 
 def fail_expired(message: Message):
@@ -34,14 +41,15 @@ def fail_expired(message: Message):
         message.lease_until = None
 
 
-def begin(app: Runtime, user_id: str, conversation_id: str, content: str | None) -> Generation:
+def begin(app: Runtime, user_id: str, conversation_id: str, content: str | None, thinking: bool | None = None) -> Generation:
     app.cache.rate_limit("ai", user_id, app.settings.ai_requests_per_minute)
     with app.sessions.begin() as db:
         conversation = owned_conversation(db, user_id, conversation_id, lock=True)
         kb_id = conversation.knowledge_base_id
-        if kb_id is None:
-            raise AppError(409, "knowledge_deleted", "对话关联的知识库已删除，请创建新对话")
-        owned_kb(db, user_id, kb_id)
+        if conversation.mode == "rag":
+            if kb_id is None:
+                raise AppError(409, "knowledge_deleted", "对话关联的知识库已删除，请创建新对话")
+            owned_kb(db, user_id, kb_id)
         latest = db.scalar(
             select(Message).where(Message.conversation_id == conversation.id)
             .order_by(Message.sequence.desc()).limit(1).with_for_update()
@@ -50,7 +58,12 @@ def begin(app: Runtime, user_id: str, conversation_id: str, content: str | None)
             fail_expired(latest)
             if latest.status in ACTIVE:
                 raise AppError(409, "generation_active", "此对话已有正在生成的回答")
-        app.providers.require(llm=True, embedding=True)
+        model = conversation.model or app.settings.llm_model
+        if app.ollama and not model:
+            raise AppError(503, "model_unconfigured", "请选择对话模型")
+        if not app.ollama and model != app.settings.llm_model:
+            raise unavailable_model()
+        app.providers.require(llm=not app.ollama, embedding=conversation.mode == "rag")
         if content is None:
             if latest is None or latest.role != "assistant":
                 raise AppError(409, "regenerate_unavailable", "当前没有可重新生成的回答")
@@ -67,10 +80,13 @@ def begin(app: Runtime, user_id: str, conversation_id: str, content: str | None)
             if sequence == 0 and conversation.title == "新对话":
                 title = " ".join(content.split())
                 conversation.title = title[:36] + ("…" if len(title) > 36 else "")
+        requested_thinking = bool(answer.thinking_enabled) if thinking is None else thinking
         answer.content, answer.status, answer.citations, answer.error_message = "", "generating", [], None
+        answer.model, answer.thinking, answer.thinking_enabled, answer.metrics = None, None, None, None
         answer.generation_id = new_id()
         answer.lease_until = utcnow() + timedelta(seconds=GENERATION_TIMEOUT + 15)
         conversation.updated_at = utcnow()
+        conversation.model = model
         db.flush()
         recent = db.scalars(
             select(Message).where(
@@ -84,6 +100,7 @@ def begin(app: Runtime, user_id: str, conversation_id: str, content: str | None)
         return Generation(
             user_id, conversation.id, kb_id, answer.generation_id,
             MessageView.model_validate(question), MessageView.model_validate(answer), history,
+            conversation.mode, model, requested_thinking,
         )
 
 
@@ -115,7 +132,8 @@ def is_active(app: Runtime, generation: Generation):
         ) is not None
 
 
-def finish(app: Runtime, generation: Generation, status: str, content: str, citations: list, error: str | None):
+def finish(app: Runtime, generation: Generation, status: str, content: str, citations: list, error: str | None,
+           model: str | None, thinking: str, thinking_enabled: bool | None, metrics: GenerationMetrics):
     with app.sessions.begin() as db:
         conversation = db.get(Conversation, generation.conversation_id, with_for_update=True)
         if conversation is None or conversation.user_id != generation.user_id:
@@ -128,6 +146,9 @@ def finish(app: Runtime, generation: Generation, status: str, content: str, cita
             error = None
         answer.status = status
         answer.content = content
+        answer.model, answer.thinking = model, thinking or None
+        answer.thinking_enabled = thinking_enabled
+        answer.metrics = metrics.model_dump() if model or metrics.retrieval_ms is not None else None
         answer.citations = [source.model_dump(mode="json") for source in citations]
         answer.error_message = error
         answer.lease_until = None

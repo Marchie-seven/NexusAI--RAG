@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     llm_max_output_tokens: int = Field(1200, ge=128, le=3000)
     model_timeout_seconds: int = Field(45, ge=5, le=120)
     model_local_only: bool = False
+    ollama_base_url: str = ""
+    ollama_context_tokens: int = Field(4096, ge=2048, le=32768)
+    ollama_keep_alive: str = Field("3m", pattern=r"^(0|[1-9][0-9]{0,2}[sm])$")
     embedding_base_url: str = ""
     embedding_api_key: SecretStr = SecretStr("")
     embedding_model: str = ""
@@ -57,6 +60,11 @@ class Settings(BaseSettings):
             raise ValueError("RAG_CHUNK_OVERLAP 必须小于 RAG_CHUNK_SIZE")
         if "*" in self.cors_origins:
             raise ValueError("请为 CORS_ORIGINS 指定具体来源")
+        if self.ollama_base_url:
+            url = urlsplit(self.ollama_base_url)
+            if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1"}
+                    or url.username is not None or url.path not in {"", "/"} or url.query or url.fragment):
+                raise ValueError("OLLAMA_BASE_URL 要求无路径的本机 HTTP 回环地址")
         if self.model_local_only:
             for address in (self.llm_base_url, self.embedding_base_url):
                 if not address:

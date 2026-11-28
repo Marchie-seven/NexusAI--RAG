@@ -16,7 +16,7 @@ const displayName = ref(auth.user?.display_name || '')
 const currentPassword = ref('')
 const newPassword = ref('')
 const repeatedPassword = ref('')
-const loading = ref(false)
+const loading = ref(true)
 const busy = ref('')
 const error = ref('')
 const profileError = ref('')
@@ -95,7 +95,7 @@ async function changePassword() {
       <div><h1>个人中心</h1><p>管理你的显示名称、密码和登录状态。</p></div>
       <button class="button secondary" @click="logoutOpen = true"><LogOut :size="17" />退出登录</button>
     </div>
-    <EmptyState v-if="loading && !auth.user" loading />
+    <EmptyState v-if="loading" loading />
     <EmptyState v-else-if="error" title="个人信息加载失败" :text="error" error><button class="button secondary" @click="load">重试</button></EmptyState>
     <template v-else-if="auth.user">
       <section class="settings-card">

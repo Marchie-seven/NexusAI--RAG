@@ -262,7 +262,8 @@ def test_rag_filters_citations_multiturn_persistence_and_regenerate(app_client):
     assert {hit.id for hit in runtime.vectors.search(user["id"], source_kb["id"], [1.0, 0.0, 0.0])}
     chat = conversation(client, headers, source_kb)
     result = events(ask(client, headers, chat))
-    assert [kind for kind, _ in result] == ["start", "delta", "delta", "delta", "done"]
+    assert [kind for kind, _ in result] == ["start", "phase", "phase", "delta", "delta", "delta", "done"]
+    assert [body["stage"] for kind, body in result if kind == "phase"] == ["retrieving", "waiting_model"]
     answer = result[-1][1]["message"]
     assert "【1】" in answer["content"] and "【998】" not in answer["content"]
     assert len(answer["citations"]) == 1

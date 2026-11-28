@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, StringConstraints, model_validator
 
 T = TypeVar("T")
 ResourceId = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")]
@@ -11,6 +11,8 @@ Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, ma
 KBName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 KBDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)]
 UtcDate = Annotated[datetime, AfterValidator(lambda value: value.replace(tzinfo=UTC))]
+ChatMode = Literal["general", "rag"]
+ModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)]
 
 
 class Envelope(BaseModel, Generic[T]):
@@ -123,8 +125,16 @@ class Citation(BaseModel):
 
 
 class ConversationCreate(Input):
-    knowledge_base_id: ResourceId
+    knowledge_base_id: ResourceId | None = None
     title: Title = "新对话"
+    mode: ChatMode = "rag"
+    model: ModelName | None = None
+
+    @model_validator(mode="after")
+    def mode_and_knowledge_base(self):
+        if (self.mode == "rag") != (self.knowledge_base_id is not None):
+            raise ValueError("知识库问答需要一个知识库，普通对话不使用知识库")
+        return self
 
 
 class ConversationUpdate(Input):
@@ -135,11 +145,17 @@ class ConversationView(Output):
     id: ResourceId
     knowledge_base_id: ResourceId | None
     title: str
+    mode: ChatMode
+    model: str | None
     created_at: UtcDate
     updated_at: UtcDate
 
 
-class Question(Input):
+class GenerationOptions(Input):
+    thinking: bool = False
+
+
+class Question(GenerationOptions):
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 
 
@@ -152,6 +168,10 @@ class MessageView(Output):
     content: str
     citations: list[Citation]
     error_message: str | None
+    model: str | None
+    thinking: str | None
+    thinking_enabled: bool | None
+    metrics: "GenerationMetrics | None"
     created_at: UtcDate
     updated_at: UtcDate
 
@@ -166,3 +186,51 @@ class ConfigView(BaseModel):
 
 class HealthView(BaseModel):
     status: Literal["ok"]
+    instance: str
+
+
+class GenerationMetrics(BaseModel):
+    model: str | None = None
+    prompt_tokens: int | None = None
+    output_tokens: int | None = None
+    tokens_per_second: float | None = None
+    load_ms: float | None = None
+    model_ms: float | None = None
+    first_answer_ms: float | None = None
+    retrieval_ms: float | None = None
+    elapsed_ms: float | None = None
+
+
+class LocalModel(BaseModel):
+    name: str
+    parameter_size: str | None
+    size_bytes: int | None
+    chat: bool
+    embedding: bool
+    thinking: Literal["toggle", "required", "unsupported", "unknown"]
+
+
+class LocalModelList(BaseModel):
+    connected: bool
+    default_model: str
+    preferred_model: str | None = None
+    models: list[LocalModel] = Field(default_factory=list)
+    error: str | None = None
+
+
+class RunningModel(BaseModel):
+    name: str
+    memory_bytes: int | None
+    vram_bytes: int | None
+    context_tokens: int | None
+
+
+class LocalModelStatus(LocalModelList):
+    version: str | None
+    running: list[RunningModel] | None
+    last_generation: GenerationMetrics | None
+    last_generated_at: UtcDate | None
+
+
+class ModelPreference(Input):
+    model: ModelName

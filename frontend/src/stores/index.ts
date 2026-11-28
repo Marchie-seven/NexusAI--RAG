@@ -1,8 +1,8 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { api } from '../api'
-import { readToken, saveToken } from '../api/client'
-import type { Conversation, User } from '../types'
+import { messageOf, readToken, saveToken } from '../api/client'
+import type { Conversation, LocalModelList, User } from '../types'
 
 export const useAuth = defineStore('auth', () => {
   const user = ref<User | null>(null)
@@ -22,9 +22,46 @@ export const useAuth = defineStore('auth', () => {
     user.value = null
     useActivity().recent = []
     useActivity().activeKnowledge = ''
+    useLocalModels().reset()
   }
 
   return { signedIn, user, signIn, clear }
+})
+
+export const useLocalModels = defineStore('local-models', () => {
+  const catalog = ref<LocalModelList>()
+  const loading = ref(false)
+  const error = ref('')
+  let fetchedAt = 0
+  let request = 0
+
+  async function load(refresh = false) {
+    if (loading.value || !refresh && Date.now() - fetchedAt < 60000) return
+    const id = ++request
+    loading.value = true
+    error.value = ''
+    try {
+      const value = await api.localModels(refresh)
+      if (request === id) {
+        catalog.value = value
+        fetchedAt = Date.now()
+      }
+    } catch (cause) {
+      if (request === id) error.value = messageOf(cause)
+    } finally {
+      if (request === id) loading.value = false
+    }
+  }
+
+  function reset() {
+    request++
+    fetchedAt = 0
+    catalog.value = undefined
+    loading.value = false
+    error.value = ''
+  }
+
+  return { catalog, loading, error, load, reset }
 })
 
 export const useTheme = defineStore('theme', () => {

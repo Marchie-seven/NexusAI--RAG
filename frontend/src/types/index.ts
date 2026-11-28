@@ -73,10 +73,14 @@ export interface Citation {
   score: number
 }
 
+export type ChatMode = 'general' | 'rag'
+
 export interface Conversation {
   id: string
   knowledge_base_id: string | null
   title: string
+  mode: ChatMode
+  model: string | null
   created_at: string
   updated_at: string
 }
@@ -90,6 +94,10 @@ export interface Message {
   content: string
   citations: Citation[]
   error_message: string | null
+  model: string | null
+  thinking: string | null
+  thinking_enabled: boolean | null
+  metrics: GenerationMetrics | null
   created_at: string
   updated_at: string
 }
@@ -105,8 +113,51 @@ export interface ModelSettings {
 export type ChatEvent =
   | { name: 'start'; data: { question: Message; answer: Message } }
   | { name: 'delta'; data: { text: string } }
+  | { name: 'thinking'; data: { text: string } }
+  | { name: 'phase'; data: { stage: 'retrieving' | 'waiting_model' } }
   | { name: 'error'; data: { code: string; message: string } }
   | { name: 'done'; data: { message: Message | null } }
+
+export interface GenerationMetrics {
+  model: string | null
+  prompt_tokens: number | null
+  output_tokens: number | null
+  tokens_per_second: number | null
+  load_ms: number | null
+  model_ms: number | null
+  first_answer_ms: number | null
+  retrieval_ms: number | null
+  elapsed_ms: number | null
+}
+
+export interface LocalModel {
+  name: string
+  parameter_size: string | null
+  size_bytes: number | null
+  chat: boolean
+  embedding: boolean
+  thinking: 'toggle' | 'required' | 'unsupported' | 'unknown'
+}
+
+export interface LocalModelList {
+  connected: boolean
+  default_model: string
+  preferred_model: string | null
+  models: LocalModel[]
+  error: string | null
+}
+
+export interface LocalModelStatus extends LocalModelList {
+  version: string | null
+  running: {
+    name: string
+    memory_bytes: number | null
+    vram_bytes: number | null
+    context_tokens: number | null
+  }[] | null
+  last_generation: GenerationMetrics | null
+  last_generated_at: string | null
+}
 
 export type SummaryEvent =
   | { name: 'start'; data: { sections_estimate: number } }

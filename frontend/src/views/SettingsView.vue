@@ -40,6 +40,10 @@ onMounted(() => {
   <section class="page-view narrow-page">
     <div class="page-heading"><div><h1>系统设置</h1><p>管理显示偏好，查看模型和资料使用方式。</p></div></div>
     <section class="settings-card">
+      <div class="settings-title"><h2>本地模型</h2></div>
+      <RouterLink class="text-link" :to="{ name: 'local-models' }">本地模型管理</RouterLink>
+    </section>
+    <section class="settings-card">
       <h2>外观</h2>
       <p class="muted">主题偏好保存在当前浏览器。</p>
       <div class="theme-options" role="group" aria-label="选择主题">

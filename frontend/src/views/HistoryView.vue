@@ -111,7 +111,7 @@ async function remove() {
       <article v-for="item in items" :key="item.id" class="history-row">
         <RouterLink class="history-link" :to="{ name: 'chat', params: { id: item.id } }">
           <span class="tile-icon"><MessageSquare :size="20" /></span>
-          <span><strong>{{ item.title }}</strong><small>{{ baseName(item.knowledge_base_id) }} · {{ timeText(item.updated_at) }}</small></span>
+          <span><strong>{{ item.title }}</strong><small>{{ item.mode === 'general' ? '普通对话' : baseName(item.knowledge_base_id) }} · {{ item.model || '模型未记录' }} · {{ timeText(item.updated_at) }}</small></span>
           <ArrowRight :size="17" class="history-arrow" />
         </RouterLink>
         <div class="row-actions">
